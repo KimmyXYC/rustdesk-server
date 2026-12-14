@@ -33,6 +33,7 @@ pub(crate) struct PeerInfo {
 }
 
 pub(crate) struct Peer {
+    pub(crate) ws: Option<std::sync::Weak<crate::ws_peers::Session>>,
     pub(crate) socket_addr: SocketAddr,
     pub(crate) last_reg_time: Instant,
     pub(crate) guid: Vec<u8>,
@@ -47,6 +48,7 @@ pub(crate) struct Peer {
 impl Default for Peer {
     fn default() -> Self {
         Self {
+            ws: None,
             socket_addr: "0.0.0.0:0".parse().unwrap(),
             last_reg_time: get_expired_time(),
             guid: Vec::new(),
@@ -94,44 +96,30 @@ impl PeerMap {
 
     #[inline]
     pub(crate) async fn update_pk(
-        &mut self,
-        id: String,
-        peer: LockPeer,
-        addr: SocketAddr,
+        &self,
+        id: &str,
+        peer: &mut Peer,
         uuid: Bytes,
         pk: Bytes,
         ip: String,
     ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
-        let (info_str, guid) = {
-            let mut w = peer.write().await;
-            w.socket_addr = addr;
-            w.uuid = uuid.clone();
-            w.pk = pk.clone();
-            w.last_reg_time = Instant::now();
-            w.info.ip = ip;
-            (
-                serde_json::to_string(&w.info).unwrap_or_default(),
-                w.guid.clone(),
-            )
-        };
-        if guid.is_empty() {
-            match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
+        let info = PeerInfo { ip };
+        let info_str = serde_json::to_string(&info).unwrap_or_default();
+        if peer.guid.is_empty() {
+            match self.db.insert_peer(id, &uuid, &pk, &info_str).await {
                 Err(err) => {
                     log::error!("db.insert_peer failed: {}", err);
                     return register_pk_response::Result::SERVER_ERROR;
                 }
-                Ok(guid) => {
-                    peer.write().await.guid = guid;
-                }
+                Ok(guid) => peer.guid = guid,
             }
-        } else {
-            if let Err(err) = self.db.update_pk(&guid, &id, &pk, &info_str).await {
-                log::error!("db.update_pk failed: {}", err);
-                return register_pk_response::Result::SERVER_ERROR;
-            }
-            log::info!("pk updated instead of insert");
+        } else if let Err(err) = self.db.update_pk(&peer.guid, id, &pk, &info_str).await {
+            log::error!("db.update_pk failed: {}", err);
+            return register_pk_response::Result::SERVER_ERROR;
         }
+        peer.info = info;
+        peer.uuid = uuid;
+        peer.pk = pk;
         register_pk_response::Result::OK
     }
 
@@ -151,8 +139,8 @@ impl PeerMap {
                 ..Default::default()
             };
             let peer = Arc::new(RwLock::new(peer));
-            self.map.write().await.insert(id.to_owned(), peer.clone());
-            return Some(peer);
+            let mut map = self.map.write().await;
+            return Some(map.entry(id.to_owned()).or_insert(peer).clone());
         }
         None
     }
