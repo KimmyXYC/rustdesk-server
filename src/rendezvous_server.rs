@@ -43,7 +43,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 enum Data {
-    Msg(Box<RendezvousMessage>, SocketAddr),
+    Msg(Box<RendezvousMessage>, String, SocketAddr),
     RelayServers0(String),
     RelayServers(RelayServers),
 }
@@ -55,8 +55,8 @@ enum Sink {
     TcpStream(TcpStreamSink),
     Ws(WsSink),
 }
-type Sender = mpsc::UnboundedSender<Data>;
-type Receiver = mpsc::UnboundedReceiver<Data>;
+type Sender = mpsc::Sender<Data>;
+type Receiver = mpsc::Receiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
@@ -153,7 +153,8 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     ws: Arc<Settings>,
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    owner: Arc<()>,
+    tcp_punch: Arc<Mutex<HashMap<SocketAddr, (Arc<()>, Sink)>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -168,6 +169,20 @@ enum LoopFailure {
     Listener2,
     Listener,
     ConsoleListener,
+}
+
+impl Peer {
+    fn route(&self) -> Option<Route> {
+        if let Some(ws) = &self.ws {
+            let route = Route::Ws(ws.clone());
+            route.addr()?;
+            Some(route)
+        } else if self.socket_addr.port() != 0 && self.last_reg_time.elapsed().as_millis() < REG_TIMEOUT as u128 {
+            Some(Route::Udp(self.socket_addr))
+        } else {
+            None
+        }
+    }
 }
 
 impl RendezvousServer {
@@ -191,7 +206,7 @@ impl RendezvousServer {
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         let mut socket = create_udp_listener(bind_addr, port, rmem).await?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Data>();
+        let (tx, mut rx) = mpsc::channel::<Data>(1024);
         let software_url = get_arg("software-url");
         let version = hbb_common::get_version_from_url(&software_url);
         if !version.is_empty() {
@@ -210,6 +225,7 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             ws,
+            owner: Arc::new(()),
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             pm,
             tx: tx.clone(),
@@ -343,7 +359,13 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                        Data::Msg(msg, id, addr) => {
+                            if let Some(peer) = self.pm.get_in_memory(&id).await {
+                                if matches!(peer.read().await.route(), Some(Route::Udp(current)) if current == addr) {
+                                    allow_err!(socket.send(msg.as_ref(), addr).await);
+                                }
+                            }
+                        }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
@@ -589,7 +611,13 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                        let mut pending = self.tcp_punch.lock().await;
+                        let slot = pending.entry(try_into_v4(addr));
+                        if let std::collections::hash_map::Entry::Vacant(slot) = slot {
+                            slot.insert((self.owner.clone(), sink));
+                        } else {
+                            return false;
+                        }
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
@@ -604,13 +632,21 @@ impl RendezvousServer {
                     }
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                        let mut pending = self.tcp_punch.lock().await;
+                        let slot = pending.entry(try_into_v4(addr));
+                        if let std::collections::hash_map::Entry::Vacant(slot) = slot {
+                            slot.insert((self.owner.clone(), sink));
+                        } else {
+                            return false;
+                        }
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                        let id = rf.id.clone();
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
-                        let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        if let Some(route) = peer.read().await.route() {
+                            allow_err!(self.send_to_peer(id, route, msg_out));
+                        }
                     }
                     return true;
                 }
@@ -794,7 +830,7 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
         ws: bool,
-    ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+    ) -> ResultType<(RendezvousMessage, Option<Route>)> {
         let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
@@ -812,19 +848,17 @@ impl RendezvousServer {
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
         if let Some(peer) = self.pm.get(&id).await {
-            let (elapsed, peer_addr) = {
-                let r = peer.read().await;
-                (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
-            };
-            if elapsed >= REG_TIMEOUT {
+            let route = peer.read().await.route();
+            let Some(peer_addr) = route.as_ref().and_then(Route::addr) else {
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
                     ..Default::default()
                 });
                 return Ok((msg_out, None));
-            }
-            
+            };
+            let target_ws = matches!(route, Some(Route::Ws(_)));
+
             // record punch hole request (from addr -> peer id/peer_addr)
             record_punch_req(
                 try_into_v4(addr).ip().to_string(),
@@ -844,7 +878,10 @@ impl RendezvousServer {
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
-            let same_intranet: bool = !ws
+            if target_ws {
+                ph.nat_type = NatType::SYMMETRIC.into();
+            }
+            let same_intranet: bool = !ws && !target_ws
                 && (peer_is_lan && is_lan || {
                     match (peer_addr, addr) {
                         (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
@@ -879,7 +916,7 @@ impl RendezvousServer {
                     ..Default::default()
                 });
             }
-            Ok((msg_out, Some(peer_addr)))
+            Ok((msg_out, route))
         } else {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -921,7 +958,7 @@ impl RendezvousServer {
 
     #[inline]
     async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr)).map(|(_, s)| s);
         tokio::spawn(async move {
             Self::send_to_sink(&mut tcp, msg).await;
         });
@@ -933,10 +970,10 @@ impl RendezvousServer {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
                     Sink::TcpStream(s) => {
-                        allow_err!(s.send(Bytes::from(bytes)).await);
+                        allow_err!(timeout(5000, s.send(Bytes::from(bytes))).await);
                     }
                     Sink::Ws(ws) => {
-                        allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
+                        allow_err!(timeout(5000, ws.send(tungstenite::Message::Binary(Bytes::from(bytes)))).await);
                     }
                 }
             }
@@ -949,7 +986,7 @@ impl RendezvousServer {
         msg: RendezvousMessage,
         addr: SocketAddr,
     ) -> ResultType<()> {
-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr)).map(|(_, s)| s);
         Self::send_to_sink(&mut sink, msg).await;
         Ok(())
     }
@@ -962,30 +999,21 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
-        let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
-        if let Some(addr) = to_addr {
-            self.tx.send(Data::Msg(msg.into(), addr))?;
+        let id = ph.id.clone();
+        let (msg, route) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
+        if let Some(route) = route {
+            self.send_to_peer(id, route, msg)?;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
         Ok(())
     }
 
-    #[inline]
-    async fn handle_udp_punch_hole_request(
-        &mut self,
-        addr: SocketAddr,
-        ph: PunchHoleRequest,
-        key: &str,
-    ) -> ResultType<()> {
-        let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, false).await?;
-        self.tx.send(Data::Msg(
-            msg.into(),
-            match to_addr {
-                Some(addr) => addr,
-                None => addr,
-            },
-        ))?;
+    fn send_to_peer(&self, id: String, route: Route, msg: RendezvousMessage) -> ResultType<()> {
+        match route {
+            Route::Udp(addr) => self.tx.try_send(Data::Msg(msg.into(), id, addr))?,
+            Route::Ws(ws) => Route::enqueue(&ws, msg.write_to_bytes()?.into())?,
+        }
         Ok(())
     }
 
@@ -1055,7 +1083,7 @@ impl RendezvousServer {
             }
             Some("relay-servers" | "rs") => {
                 if let Some(rs) = fds.next() {
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    self.tx.try_send(Data::RelayServers0(rs.to_owned())).ok();
                 } else {
                     for ip in self.relay_servers.iter() {
                         let _ = writeln!(res, "{ip}");
@@ -1173,7 +1201,7 @@ impl RendezvousServer {
                     } else {
                         ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
                     }
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    self.tx.try_send(Data::RelayServers0(rs.to_owned())).ok();
                 } else {
                     let _ = writeln!(
                         res,
@@ -1250,6 +1278,7 @@ impl RendezvousServer {
     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
         let mut rs = self.clone();
+        rs.owner = Arc::new(());
         let key = key.to_owned();
         tokio::spawn(async move {
             allow_err!(rs.handle_listener_inner(stream, addr, &key, ws).await);
@@ -1418,7 +1447,11 @@ impl RendezvousServer {
             }
         }
         if sink.is_none() {
-            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+            let mut pending = self.tcp_punch.lock().await;
+            let addr = try_into_v4(addr);
+            if matches!(pending.get(&addr), Some((owner, _)) if Arc::ptr_eq(owner, &self.owner)) {
+                pending.remove(&addr);
+            }
         }
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())
@@ -1519,7 +1552,7 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     log::debug!("check_relay_servers");
     let rs = std::mem::take(&mut *rs.lock().await);
     if !rs.is_empty() {
-        tx.send(Data::RelayServers(rs)).ok();
+        tx.try_send(Data::RelayServers(rs)).ok();
     }
 }
 
