@@ -1,3 +1,16 @@
+# RustDesk Server 原生 WebSocket 注册分支
+
+本地开发分支 `feature/websocket-registration` 基于 [官方 691a45e](https://github.com/rustdesk/rustdesk-server/commit/691a45e851f68fd7144d5936990a7f7eab9278b4)，保留 AGPL-3.0、原作者及原有协议。新增 hbbs 的原版 WS 被控端注册、保活、在线状态和混合信令路由。未修改客户端、hbbr、数据库格式或 protobuf。
+
+**默认关闭。** 按[部署文档](docs/deployment.md)构建本地镜像，复制 .env.example 为 ws.env，调整域名、数据目录和可信代理，设 WS_REGISTER=Y。在现有 Nginx TLS 站点加入 [WS 路径](deploy/nginx-ws.conf)。请勿直接将此示例指向正在使用的生产目录。
+
+原版 Linux 1.5.5 在隔离环境完成四种组合的桌面和键鼠验证。注册身份的可信程度受原协议约束，部署前请阅读[安全边界](docs/security.md)和[测试记录及限制](docs/testing.md)。本仓库未发布分支镜像，下面的上游下载链接不包含本修改。
+
+- [架构与时序](docs/architecture.md) · [上游和参考实现调查](docs/upstream-analysis.md) · [协议与客户端设置](docs/websocket-registration.md)
+- [配置](docs/configuration.md) · [升级、回滚和上游同步](docs/upgrade-and-rollback.md) · [变更记录](CHANGELOG.md)
+
+---
+
 # RustDesk Server Program
 
 [![build](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml)
