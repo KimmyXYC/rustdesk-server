@@ -1,0 +1,53 @@
+name: rustdesk-ws
+x-server: &server
+  image: ${SERVER_IMAGE:-rustdesk-server-ws:1.1.17-ws.1}
+  pull_policy: never
+  restart: unless-stopped
+  volumes:
+    - ${DATA_DIR:-./rustdesk-data}:/data
+  stop_grace_period: 15s
+
+services:
+  hbbs:
+    <<: *server
+    build:
+      context: .
+    command: ["hbbs", "-k", "-", "-r", "${RELAY_SERVER:?Set the public relay hostname}"]
+    environment:
+      WS_REGISTER: "${WS_REGISTER:-N}"
+      WS_KEEPALIVE_SECS: "${WS_KEEPALIVE_SECS:-12}"
+      WS_HEARTBEAT_TIMEOUT_SECS: "${WS_HEARTBEAT_TIMEOUT_SECS:-45}"
+      MAX_WS_PEERS: "${MAX_WS_PEERS:-10000}"
+      MAX_WS_CONN_PER_IP: "${MAX_WS_CONN_PER_IP:-64}"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-}"
+    ports:
+      - "${PUBLIC_BIND:-0.0.0.0}:21115:21115"
+      - "${PUBLIC_BIND:-0.0.0.0}:21116:21116"
+      - "${PUBLIC_BIND:-0.0.0.0}:21116:21116/udp"
+      - "127.0.0.1:21118:21118"
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "test -s id_ed25519.pub && test -s id_ed25519 && test -s db_v2.sqlite3 && : >/dev/tcp/127.0.0.1/21116 && : >/dev/tcp/127.0.0.1/21118"]
+      interval: 20s
+      start_period: 5s
+      timeout: 4s
+      retries: 3
+  hbbr:
+    <<: *server
+    command: ["hbbr", "-k", "-"]
+    depends_on:
+      hbbs:
+        condition: service_healthy
+    ports:
+      - "${PUBLIC_BIND:-0.0.0.0}:21117:21117"
+      - "127.0.0.1:21119:21119"
+    healthcheck:
+      test: ["CMD", "bash", "-ec", ": >/dev/tcp/127.0.0.1/21117 && : >/dev/tcp/127.0.0.1/21119"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SERVER_SUBNET:-172.30.218.0/24}
+          gateway: ${SERVER_GATEWAY:-172.30.218.1}

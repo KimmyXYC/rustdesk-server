@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!libs
+libs/*
+!libs/hbb_common
+libs/hbb_common/.git
