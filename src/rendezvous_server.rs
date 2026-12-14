@@ -1256,6 +1256,78 @@ impl RendezvousServer {
         });
     }
 
+    async fn serve_registered(
+        &self,
+        addr: SocketAddr,
+        first: RegisterPk,
+        mut writer: WsSink,
+        mut reader: hbb_common::futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<TcpStream>,
+        >,
+    ) -> ResultType<()> {
+        use tungstenite::Message::Binary;
+        use rendezvous_message::Union;
+        let (session, mut rx) = Session::new(first.id.clone(), addr, self.ws.timeout);
+        let mut heartbeat = interval(self.ws.interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        let mut next = Some(first);
+        let mut renewal = false;
+        loop {
+            if let Some(rk) = next.take() {
+                let result = self.register_pk(rk, addr, Some(&session), renewal).await;
+                let mut reply = RendezvousMessage::new();
+                reply.set_register_pk_response(RegisterPkResponse {
+                    result: result.into(),
+                    keep_alive: self.ws.interval.as_secs() as i32,
+                    ..Default::default()
+                });
+                timeout(5000, writer.send(Binary(reply.write_to_bytes()?.into()))).await??;
+                if result != register_pk_response::Result::OK || !session.refresh() {
+                    break;
+                }
+                renewal = true;
+            }
+            let remaining = session.remaining();
+            if remaining.is_zero() {
+                break;
+            }
+            let data = tokio::select! {
+                _ = session.replaced.notified() => break,
+                _ = tokio::time::sleep(remaining) => break,
+                _ = heartbeat.tick() => Bytes::new(),
+                Some(data) = rx.recv() => data,
+                frame = reader.next() => {
+                    let bytes = match frame {
+                        Some(Ok(Binary(data))) => data,
+                        Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => continue,
+                        _ => break,
+                    };
+                    if bytes.is_empty() {
+                        if !session.refresh() { break; }
+                        continue;
+                    }
+                    match RendezvousMessage::parse_from_bytes(&bytes)?.union {
+                        Some(Union::RegisterPeer(rp)) if rp.id == session.id && session.refresh() => {
+                            let mut reply = RendezvousMessage::new();
+                            reply.set_register_peer_response(RegisterPeerResponse::new());
+                            reply.write_to_bytes()?.into()
+                        }
+                        Some(Union::RegisterPk(rk)) => {
+                            next = Some(rk);
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+            };
+            timeout(5000, writer.send(Binary(data))).await??;
+        }
+        drop(session);
+        let _ = timeout(1000, writer.close()).await;
+        Ok(())
+    }
+
     /// Processes rendezvous messages on an accepted TCP or WebSocket connection.
     #[inline]
     async fn handle_listener_inner(
@@ -1321,31 +1393,8 @@ impl RendezvousServer {
                                 continue;
                             }
                             Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                                let (session, mut rx) = Session::new(rk.id.clone(), addr, self.ws.timeout);
-                                let mut next = Some(rk);
-                                if let Some(Sink::Ws(mut writer)) = sink.take() {
-                                    loop {
-                                        if let Some(rk) = next.take() {
-                                            let result = self.register_pk(rk, addr, Some(&session), false).await;
-                                            let mut reply = RendezvousMessage::new();
-                                            reply.set_register_pk_response(RegisterPkResponse {
-                                                result: result.into(),
-                                                keep_alive: self.ws.interval.as_secs() as i32,
-                                                ..Default::default()
-                                            });
-                                            timeout(5000, writer.send(tungstenite::Message::Binary(reply.write_to_bytes()?.into()))).await??;
-                                            if result != register_pk_response::Result::OK { break; }
-                                        }
-                                        tokio::select! {
-                                            _ = session.replaced.notified() => break,
-                                            _ = tokio::time::sleep(session.remaining()) => break,
-                                            Some(data) = rx.recv() => {
-                                                timeout(5000, writer.send(tungstenite::Message::Binary(data))).await??;
-                                            }
-                                            _ = b.next() => break,
-                                        }
-                                    }
-                                    let _ = timeout(1000, writer.close()).await;
+                                if let Some(Sink::Ws(writer)) = sink.take() {
+                                    return self.serve_registered(addr, rk, writer, b).await;
                                 }
                                 return Ok(());
                             }
