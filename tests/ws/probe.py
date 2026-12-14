@@ -296,7 +296,21 @@ def extra():
     print("shared IP, TCP presence, proxy trust and silent session expiry PASS")
 
 
+def wait_for_shutdown():
+    with ws() as conn:
+        register(conn, "21000005")
+        Path("/tmp/session-ready").touch()
+        try:
+            while True:
+                assert conn.recv(20) == b""
+                conn.send(b"")
+        except ConnectionClosed as closed:
+            assert closed.rcvd is not None, "hbbs reset the connection without Close"
+            print("registered WebSocket shutdown frame PASS")
+
+
 def after_restart():
+    assert online("21000005") == b"\0"
     assert online("21000001") == b"\0"
     with ws() as bad:
         register(bad, "21000001", 2, pk=b"X"*32)

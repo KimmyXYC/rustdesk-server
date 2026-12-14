@@ -29,7 +29,15 @@ ready() {
 }
 ready
 compose exec -T probe python -u probe.py
+compose exec -T probe python -c 'import probe; probe.wait_for_shutdown()' &
+watcher=$!
+for i in $(seq 1 15); do
+    if compose exec -T probe test -f /tmp/session-ready; then break; fi
+    sleep 1
+done
+compose exec -T probe test -f /tmp/session-ready
 compose restart hbbs
+wait "$watcher"
 ready
 compose exec -T probe python -c 'import probe; probe.after_restart()'
 if [ "${LOAD_MIB:-0}" -gt 0 ]; then

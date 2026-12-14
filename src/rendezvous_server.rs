@@ -335,6 +335,7 @@ impl RendezvousServer {
                 }
             });
         };
+        let shutdown = rs.ws.shutdown.clone();
         let main_task = async move {
             loop {
                 log::info!("Start");
@@ -376,7 +377,12 @@ impl RendezvousServer {
         let listen_signal = listen_signal();
         tokio::select!(
             res = main_task => res,
-            res = listen_signal => res,
+            res = listen_signal => {
+                // Stop accepting, then give registered writers a bounded close window.
+                shutdown.send_replace(true);
+                let _ = timeout(2000, shutdown.closed()).await;
+                res
+            },
         )
     }
 
@@ -1359,6 +1365,10 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         use rendezvous_message::Union;
         use tungstenite::Message::Binary;
+        let mut shutdown = self.ws.shutdown.subscribe();
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         let (session, mut rx) = Session::new(first.id.clone(), addr, self.ws.timeout);
         let mut heartbeat = interval(self.ws.interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1386,6 +1396,7 @@ impl RendezvousServer {
                 break;
             }
             let data = tokio::select! {
+                _ = shutdown.changed() => break,
                 _ = session.replaced.notified() => break,
                 _ = tokio::time::sleep(remaining) => break,
                 _ = heartbeat.tick() => Bytes::new(),
@@ -1795,6 +1806,24 @@ mod tests {
         let saved = reloaded.get(&rk.id).await.unwrap();
         assert_eq!(saved.read().await.pk, rk.pk);
         assert!(saved.read().await.route().is_none());
+
+        // Simulate a conflicting insert after lookup. Failed persistence must
+        // publish neither the proposed identity nor its live route.
+        let mut conflict = rk.clone();
+        conflict.id = "987655".into();
+        let vacant = server.pm.get_or(&conflict.id).await;
+        reloaded
+            .db
+            .insert_peer(&conflict.id, &rk.uuid, &rk.pk, "{}")
+            .await
+            .unwrap();
+        let (c, _rx_c) = Session::new(conflict.id.clone(), addr, Duration::from_secs(45));
+        assert_eq!(
+            server.register_pk(conflict, addr, Some(&c), false).await,
+            register_pk_response::Result::SERVER_ERROR
+        );
+        let failed = vacant.read().await;
+        assert!(failed.pk.is_empty() && failed.uuid.is_empty() && failed.route().is_none());
     }
 
     #[test]

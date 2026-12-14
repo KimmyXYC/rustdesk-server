@@ -3,7 +3,7 @@
 use hbb_common::{
     bail,
     bytes::Bytes,
-    tokio::sync::{mpsc, Notify, Semaphore},
+    tokio::sync::{mpsc, watch, Notify, Semaphore},
     ResultType,
 };
 use ipnetwork::IpNetwork;
@@ -20,6 +20,7 @@ pub(crate) struct Settings {
     pub timeout: Duration,
     proxies: Vec<IpNetwork>,
     per_ip: usize,
+    pub shutdown: watch::Sender<bool>,
     pub slots: Arc<Semaphore>,
     counts: Mutex<HashMap<IpAddr, usize>>,
 }
@@ -62,6 +63,7 @@ impl Settings {
             timeout: Duration::from_secs(timeout as _),
             proxies,
             per_ip: number("MAX_WS_CONN_PER_IP", 64, 1_000_000)?,
+            shutdown: watch::channel(false).0,
             slots: Arc::new(Semaphore::new(number("MAX_WS_PEERS", 10000, 1_000_000)?)),
             counts: Mutex::default(),
         })
