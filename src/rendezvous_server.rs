@@ -698,6 +698,10 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
+                Some(rendezvous_message::Union::OnlineRequest(query)) if ws && self.ws.enabled => {
+                    let reply = self.online_response(query.peers).await;
+                    Self::send_to_sink(sink, reply).await;
+                }
                 Some(rendezvous_message::Union::RegisterPk(_)) => {
                     let res = register_pk_response::Result::NOT_SUPPORT;
                     let mut msg_out = RendezvousMessage::new();
@@ -928,19 +932,15 @@ impl RendezvousServer {
     }
 
     #[inline]
-    async fn handle_online_request(
-        &mut self,
-        stream: &mut FramedStream,
-        peers: Vec<String>,
-    ) -> ResultType<()> {
+    async fn online_response(&self, peers: Vec<String>) -> RendezvousMessage {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+
                 // bytes index from left to right
                 let states_idx = i / 8;
                 let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
+                if peer.read().await.route().is_some() {
                     states[states_idx] |= 0x01 << bit_idx;
                 }
             }
@@ -951,9 +951,7 @@ impl RendezvousServer {
             states: states.into(),
             ..Default::default()
         });
-        stream.send(&msg_out).await?;
-
-        Ok(())
+        msg_out
     }
 
     #[inline]
@@ -1266,7 +1264,8 @@ impl RendezvousServer {
                             stream.send(&msg_out).await.ok();
                         }
                         Some(rendezvous_message::Union::OnlineRequest(or)) => {
-                            allow_err!(rs.handle_online_request(&mut stream, or.peers).await);
+                            let reply = rs.online_response(or.peers).await;
+                            allow_err!(stream.send(&reply).await);
                         }
                         _ => {}
                     }
@@ -1341,6 +1340,9 @@ impl RendezvousServer {
                             let mut reply = RendezvousMessage::new();
                             reply.set_register_peer_response(RegisterPeerResponse::new());
                             reply.write_to_bytes()?.into()
+                        }
+                        Some(Union::OnlineRequest(query)) => {
+                            self.online_response(query.peers).await.write_to_bytes()?.into()
                         }
                         Some(Union::RegisterPk(rk)) => {
                             next = Some(rk);
