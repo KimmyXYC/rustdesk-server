@@ -11,11 +11,18 @@ services:
       WS_KEEPALIVE_SECS: ${INTERVAL:-2}
       WS_HEARTBEAT_TIMEOUT_SECS: ${TIMEOUT:-6}
     volumes: [data:/data]
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "test -s id_ed25519.pub && : >/dev/tcp/127.0.0.1/21118"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
   hbbr:
     image: ${TEST_IMAGE:-rd-ws-local:691a45e}
     command: [hbbr, -k, "-"]
     volumes: [data:/data]
-    depends_on: [hbbs]
+    depends_on:
+      hbbs:
+        condition: service_healthy
   edge:
     image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
     depends_on: [hbbs, hbbr]

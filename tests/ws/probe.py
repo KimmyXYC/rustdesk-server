@@ -155,12 +155,18 @@ def matrix(left, right, device):
     reply.close()
     ctl.close()
     target.close()
+    exchange(left, right, nonce, 16)
+    print(left, right, "PASS", flush=True)
+
+
+def exchange(left, right, nonce, blocks):
+    local = left == right == "tcp"
     a, b = Wire(left, True), Wire(right, True)
     for leg in (a, b):
         leg.send(packet("request_relay", uuid=nonce, licence_key=key))
     time.sleep(.15)
     for sender, receiver in ((a, b), (b, a)):
-        for _ in range(16):
+        for _ in range(blocks):
             payload = os.urandom(262144)
             if local:
                 sender.conn.sendall(payload)
@@ -170,7 +176,26 @@ def matrix(left, right, device):
                 assert receiver.recv() == payload
     a.close()
     b.close()
-    print(left, right, "PASS", flush=True)
+
+
+def soak(mib):
+    assert mib > 0
+    exchange("ws", "ws", str(uuid.uuid4()), 4 * mib)
+    print("relay load PASS", mib, "MiB each direction", flush=True)
+    with ws("relay") as a, ws("relay") as b, ws() as unregistered:
+        request = packet("request_relay", uuid=str(uuid.uuid4()), licence_key=key)
+        a.send(request)
+        b.send(request)
+        a.send(b"paired")
+        assert b.recv(5) == b"paired"
+        start = time.monotonic()
+        for conn in (unregistered, a, b):
+            try:
+                conn.recv(40)
+                raise AssertionError("silent socket remained open")
+            except ConnectionClosed:
+                assert 27 < time.monotonic() - start < 42
+    print("unregistered and fully silent relay deadlines PASS")
 
 
 def negative():

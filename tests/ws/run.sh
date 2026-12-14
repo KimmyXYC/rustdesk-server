@@ -32,6 +32,9 @@ compose exec -T probe python -u probe.py
 compose restart hbbs
 ready
 compose exec -T probe python -c 'import probe; probe.after_restart()'
+if [ "${LOAD_MIB:-0}" -gt 0 ]; then
+    compose exec -T probe python -u -c 'import probe, sys; probe.soak(int(sys.argv[1]))' "$LOAD_MIB"
+fi
 if [ "${IDLE_SECONDS:-0}" -gt 0 ]; then
     compose exec -T probe python -u probe.py "$IDLE_SECONDS"
 fi
