@@ -1,0 +1,46 @@
+services:
+  baseline:
+    image: ${TEST_IMAGE:-rd-ws-local:691a45e}
+    command: [hbbs]
+  hbbs:
+    image: ${TEST_IMAGE:-rd-ws-local:691a45e}
+    command: [hbbs, -r, hbbr, -k, "-"]
+    environment:
+      WS_REGISTER: Y
+      TRUSTED_PROXY_CIDRS: ${LAB_PREFIX:-172.29.218}.10/32
+      WS_KEEPALIVE_SECS: ${INTERVAL:-2}
+      WS_HEARTBEAT_TIMEOUT_SECS: ${TIMEOUT:-6}
+    volumes: [data:/data]
+  hbbr:
+    image: ${TEST_IMAGE:-rd-ws-local:691a45e}
+    command: [hbbr, -k, "-"]
+    volumes: [data:/data]
+    depends_on: [hbbs]
+  edge:
+    image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+    depends_on: [hbbs, hbbr]
+    networks:
+      default:
+        ipv4_address: ${LAB_PREFIX:-172.29.218}.10
+        aliases: [rd.test]
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${LAB:?}/tls:/tls:ro
+  probe:
+    environment:
+      TIMEOUT: ${TIMEOUT:-6}
+    image: rd-probe:local
+    command: [sleep, infinity]
+    volumes:
+      - ./probe.py:/test/probe.py:ro
+      - ${LAB:?}/tls/test.crt:/test/test.crt:ro
+      - ${LAB:?}/r.pb:/test/r.pb:ro
+      - data:/data:ro
+volumes:
+  data:
+networks:
+  default:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${LAB_PREFIX:-172.29.218}.0/24

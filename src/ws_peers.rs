@@ -181,3 +181,89 @@ impl Route {
         bail!("WS route expired or busy")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(entries: &[(&str, &str)]) -> ResultType<Settings> {
+        Settings::parse(|name| {
+            entries
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn settings_and_proxy_boundary() {
+        let s = settings(&[]).unwrap();
+        assert!(!s.enabled);
+        assert_eq!(s.slots.available_permits(), 10_000);
+        assert_eq!(s.interval.as_secs(), 12);
+        assert_eq!(s.timeout.as_secs(), 45);
+        assert!(!s.trusted("127.0.0.1".parse().unwrap()));
+        for invalid in [
+            ("WS_REGISTER", "maybe"),
+            ("WS_KEEPALIVE_SECS", "0"),
+            ("WS_HEARTBEAT_TIMEOUT_SECS", "23"),
+            ("MAX_WS_PEERS", "1000001"),
+            ("MAX_WS_CONN_PER_IP", "-1"),
+            ("TRUSTED_PROXY_CIDRS", "::1/130"),
+        ] {
+            assert!(settings(&[invalid]).is_err());
+        }
+        let s = settings(&[
+            ("WS_REGISTER", "Y"),
+            ("TRUSTED_PROXY_CIDRS", "127.0.0.1/32,::1/128"),
+        ])
+        .unwrap();
+        assert!(s.enabled && s.trusted("::1".parse().unwrap()));
+        assert!(!s.trusted("127.0.0.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn shared_address_permits_are_released() {
+        let s = Arc::new(settings(&[("MAX_WS_CONN_PER_IP", "2")]).unwrap());
+        let ip = "192.0.2.1".parse().unwrap();
+        let a = s.admit(ip).unwrap();
+        let _b = s.admit(ip).unwrap();
+        assert!(s.admit(ip).is_none());
+        drop(a);
+        assert!(s.admit(ip).is_some());
+    }
+
+    #[test]
+    fn bounded_delivery_and_revocation() {
+        let (owner, mut rx) = Session::new(
+            "123456".into(),
+            "192.0.2.1:42".parse().unwrap(),
+            Duration::from_secs(45),
+        );
+        let w = Arc::downgrade(&owner);
+        for _ in 0..16 {
+            Route::enqueue(&w, Bytes::new()).unwrap();
+        }
+        assert!(Route::enqueue(&w, Bytes::new()).is_err());
+        rx.try_recv().unwrap();
+        owner.retire();
+        assert!(!owner.refresh());
+        assert!(Route::enqueue(&w, Bytes::new()).is_err());
+    }
+
+    #[test]
+    fn refresh_cannot_resurrect_timeout() {
+        let (s, _rx) = Session::new(
+            "123456".into(),
+            "192.0.2.1:42".parse().unwrap(),
+            Duration::from_secs(5),
+        );
+        *s.last.lock().unwrap() = Some(Instant::now() - Duration::from_secs(3));
+        assert!(s.refresh());
+        assert!(s.remaining() > Duration::from_secs(3));
+        *s.last.lock().unwrap() = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!s.refresh());
+        assert!(Route::Ws(Arc::downgrade(&s)).addr().is_none());
+    }
+}
