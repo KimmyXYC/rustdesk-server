@@ -2,6 +2,12 @@
 
 先在空目录和隔离网络验收。现有服务升级前阅读[升级与回滚](upgrade-and-rollback.md)。以下命令只适用于拟部署的独立项目，不能与正在使用相同端口或目录的另一个实例同时启动。
 
+## 使用 GHCR 镜像
+
+推送 feature/websocket-registration 分支后，Actions 在两种原生架构上构建，分别运行 hbbs 和 hbbr 的版本检查，再发布合并清单。ws 标签随分支更新。部署时从成功的工作流摘要复制完整的 `ghcr.io/kimmyxyc/rustdesk-server@sha256:…`，将其写入 ws.env 的 SERVER_IMAGE。也可使用 `ghcr.io/kimmyxyc/rustdesk-server:sha-<完整提交 SHA>`。
+
+若包为私有，先用具有 read:packages 权限的账号登录 ghcr.io。由于 Compose 设置了 pull_policy: never，启动前需显式执行 `docker pull` 拉取 SERVER_IMAGE 指定的完整引用。不要在使用远程镜像时再执行本地构建覆盖该标签。
+
 ## 构建
 
 需要 Git、Docker BuildKit 和 Compose v2。使用已审核的分支提交及其 gitlink。仓库已有 .env 和用于编译的 SQLite 文件，勿用生产数据覆盖它们。

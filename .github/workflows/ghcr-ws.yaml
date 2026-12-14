@@ -1,0 +1,71 @@
+name: Publish WebSocket server to GHCR
+
+on:
+  push:
+    branches: [feature/websocket-registration]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-ws
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/kimmyxyc/rustdesk-server
+
+jobs:
+  build:
+    if: github.repository == 'KimmyXYC/rustdesk-server'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and smoke-test native binaries
+        run: |
+          tag="$IMAGE:sha-$GITHUB_SHA-${{ matrix.arch }}"
+          docker buildx build --load --platform linux/${{ matrix.arch }} \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0" \
+            -t "$tag" .
+          docker run --rm --network none "$tag" hbbs --version
+          docker run --rm --network none "$tag" hbbr --version
+      - name: Push architecture image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:sha-$GITHUB_SHA-${{ matrix.arch }}"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Publish and verify both platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          ref="$IMAGE:sha-$GITHUB_SHA"
+          docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
+          docker buildx imagetools inspect "$ref" --raw > index.json
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | unique == ["amd64","arm64"]' index.json
+          digest=$(docker buildx imagetools inspect "$ref" | awk '$1 == "Digest:" {print $2}')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools create -t "$IMAGE:ws" "$IMAGE@$digest"
+          docker buildx imagetools inspect "$IMAGE:ws"
+          echo "$IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
