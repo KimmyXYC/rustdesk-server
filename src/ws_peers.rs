@@ -101,7 +101,7 @@ pub(crate) struct Session {
     pub addr: SocketAddr,
     pub replaced: Notify,
     tx: mpsc::Sender<Bytes>,
-    last: Mutex<Instant>,
+    last: Mutex<Option<Instant>>,
     timeout: Duration,
 }
 
@@ -118,7 +118,7 @@ impl Session {
                 addr,
                 replaced: Notify::new(),
                 tx,
-                last: Mutex::new(Instant::now()),
+                last: Mutex::new(Some(Instant::now())),
                 timeout,
             }),
             rx,
@@ -128,14 +128,23 @@ impl Session {
     pub fn remaining(&self) -> Duration {
         self.last
             .lock()
+            .ok()
+            .and_then(|t| *t)
             .map(|t| self.timeout.saturating_sub(t.elapsed()))
             .unwrap_or_default()
     }
 
+    pub fn retire(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = None;
+        }
+        self.replaced.notify_one();
+    }
+
     pub fn refresh(&self) -> bool {
         if let Ok(mut last) = self.last.lock() {
-            if last.elapsed() < self.timeout {
-                *last = Instant::now();
+            if matches!(*last, Some(t) if t.elapsed() < self.timeout) {
+                *last = Some(Instant::now());
                 return true;
             }
         }
@@ -161,8 +170,12 @@ impl Route {
     }
     pub fn enqueue(w: &Weak<Session>, bytes: Bytes) -> ResultType<()> {
         if let Some(s) = w.upgrade() {
-            if !s.remaining().is_zero() && s.tx.try_send(bytes).is_ok() {
-                return Ok(());
+            if let Ok(last) = s.last.lock() {
+                if matches!(*last, Some(t) if t.elapsed() < s.timeout)
+                    && s.tx.try_send(bytes).is_ok()
+                {
+                    return Ok(());
+                }
             }
         }
         bail!("WS route expired or busy")

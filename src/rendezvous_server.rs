@@ -55,6 +55,42 @@ enum Sink {
     TcpStream(TcpStreamSink),
     Ws(WsSink),
 }
+// A pending reply belongs to one short-lived controller connection. The
+// address is echoed on the wire, so collisions must never replace a live sink.
+type Replies = Arc<std::sync::Mutex<HashMap<SocketAddr, (Arc<()>, Sink)>>>;
+
+struct Pending {
+    replies: Replies,
+    addr: SocketAddr,
+    owner: Arc<()>,
+}
+
+impl Pending {
+    fn new(replies: Replies, addr: SocketAddr) -> Self {
+        Self { replies, addr: try_into_v4(addr), owner: Arc::new(()) }
+    }
+
+    fn reserve(&self, sink: &mut Option<Sink>) -> bool {
+        let Ok(mut replies) = self.replies.lock() else { return false };
+        if let Some((owner, _)) = replies.get(&self.addr) {
+            return Arc::ptr_eq(owner, &self.owner);
+        }
+        let Some(sink) = sink.take() else { return false };
+        replies.insert(self.addr, (self.owner.clone(), sink));
+        true
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Ok(mut replies) = self.replies.lock() {
+            if matches!(replies.get(&self.addr), Some((owner, _)) if Arc::ptr_eq(owner, &self.owner)) {
+                replies.remove(&self.addr);
+            }
+        }
+    }
+}
+
 type Sender = mpsc::Sender<Data>;
 type Receiver = mpsc::Receiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
@@ -153,8 +189,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     ws: Arc<Settings>,
-    owner: Arc<()>,
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, (Arc<()>, Sink)>>>,
+    tcp_punch: Replies,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -225,8 +260,7 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             ws,
-            owner: Arc::new(()),
-            tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            tcp_punch: Replies::default(),
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -588,7 +622,7 @@ impl RendezvousServer {
         }
         if let Some(previous) = old {
             if !renewal {
-                previous.replaced.notify_one();
+                previous.retire();
             }
         }
         peer.ws = session.map(Arc::downgrade);
@@ -600,24 +634,22 @@ impl RendezvousServer {
     #[inline]
     async fn handle_tcp(
         &mut self,
-        bytes: &[u8],
+        msg_in: RendezvousMessage,
+        pending: &Pending,
         sink: &mut Option<Sink>,
         addr: SocketAddr,
         key: &str,
         ws: bool,
     ) -> bool {
-        if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+        // A connection waiting for a reply may retry a request, but cannot
+        // simultaneously act as its own responding endpoint.
+        if sink.is_some() || matches!(&msg_in.union,
+            Some(rendezvous_message::Union::PunchHoleRequest(_) | rendezvous_message::Union::RequestRelay(_))
+        ) {
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        let mut pending = self.tcp_punch.lock().await;
-                        let slot = pending.entry(try_into_v4(addr));
-                        if let std::collections::hash_map::Entry::Vacant(slot) = slot {
-                            slot.insert((self.owner.clone(), sink));
-                        } else {
-                            return false;
-                        }
+                    if !pending.reserve(sink) {
+                        return false;
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
@@ -630,15 +662,8 @@ impl RendezvousServer {
                         );
                         return false;
                     }
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        let mut pending = self.tcp_punch.lock().await;
-                        let slot = pending.entry(try_into_v4(addr));
-                        if let std::collections::hash_map::Entry::Vacant(slot) = slot {
-                            slot.insert((self.owner.clone(), sink));
-                        } else {
-                            return false;
-                        }
+                    if !pending.reserve(sink) {
+                        return false;
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let id = rf.id.clone();
@@ -936,7 +961,6 @@ impl RendezvousServer {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-
                 // bytes index from left to right
                 let states_idx = i / 8;
                 let bit_idx = 7 - i % 8;
@@ -954,9 +978,13 @@ impl RendezvousServer {
         msg_out
     }
 
+    fn take_reply(&self, addr: SocketAddr) -> Option<Sink> {
+        self.tcp_punch.lock().ok()?.remove(&try_into_v4(addr)).map(|(_, sink)| sink)
+    }
+
     #[inline]
     async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr)).map(|(_, s)| s);
+        let mut tcp = self.take_reply(addr);
         tokio::spawn(async move {
             Self::send_to_sink(&mut tcp, msg).await;
         });
@@ -984,7 +1012,7 @@ impl RendezvousServer {
         msg: RendezvousMessage,
         addr: SocketAddr,
     ) -> ResultType<()> {
-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr)).map(|(_, s)| s);
+        let mut sink = self.take_reply(addr);
         Self::send_to_sink(&mut sink, msg).await;
         Ok(())
     }
@@ -1228,7 +1256,7 @@ impl RendezvousServer {
 
     /// Handles loopback console requests and external NAT or online-status queries.
     async fn handle_listener2(&self, stream: TcpStream, addr: SocketAddr) {
-        let mut rs = self.clone();
+        let rs = self.clone();
         let ip = try_into_v4(addr).ip();
         if ip.is_loopback() {
             tokio::spawn(async move {
@@ -1277,7 +1305,6 @@ impl RendezvousServer {
     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
         let mut rs = self.clone();
-        rs.owner = Arc::new(());
         let key = key.to_owned();
         tokio::spawn(async move {
             allow_err!(rs.handle_listener_inner(stream, addr, &key, ws).await);
@@ -1303,7 +1330,10 @@ impl RendezvousServer {
         let mut renewal = false;
         loop {
             if let Some(rk) = next.take() {
-                let result = self.register_pk(rk, addr, Some(&session), renewal).await;
+                let result = timeout(
+                    10_000,
+                    self.register_pk(rk, addr, Some(&session), renewal),
+                ).await?;
                 let mut reply = RendezvousMessage::new();
                 reply.set_register_pk_response(RegisterPkResponse {
                     result: result.into(),
@@ -1352,6 +1382,9 @@ impl RendezvousServer {
                     }
                 }
             };
+            if session.remaining().is_zero() {
+                break;
+            }
             timeout(5000, writer.send(Binary(data))).await??;
         }
         drop(session);
@@ -1371,20 +1404,31 @@ impl RendezvousServer {
         let mut sink;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+            let source = try_into_v4(addr).ip();
+            let trusted = self.ws.trusted(source);
+            let mut permit = None;
+            if self.ws.enabled && !trusted {
+                let Some(slot) = self.ws.admit(source) else {
+                    return Ok(());
+                };
+                permit = Some(slot);
+            }
             let _slot = if self.ws.enabled {
-                Some(self.ws.slots.clone().try_acquire_owned()?)
+                let Ok(slot) = self.ws.slots.clone().try_acquire_owned() else {
+                    return Ok(());
+                };
+                Some(slot)
             } else {
                 None
             };
             let callback = |req: &Request, response: Response| {
                 let headers = req.headers();
-                if self.ws.trusted(try_into_v4(addr).ip()) {
-                    if let Some(header) = headers.get("X-Real-IP") {
-                        if headers.get_all("X-Real-IP").iter().count() == 1 {
-                            if let Ok(ip) = header.to_str().unwrap_or_default().parse() {
-                                addr = try_into_v4(SocketAddr::new(ip, addr.port()));
-                            }
-                        }
+                if trusted && headers.get_all("X-Real-IP").iter().count() == 1 {
+                    if let Some(ip) = headers.get("X-Real-IP")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|v| v.parse().ok())
+                    {
+                        addr = try_into_v4(SocketAddr::new(ip, addr.port()));
                     }
                 }
                 Ok(response)
@@ -1399,21 +1443,23 @@ impl RendezvousServer {
                 tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
             )
             .await??;
-            let _permit = if self.ws.enabled {
+            let _permit = if self.ws.enabled && trusted {
                 let Some(permit) = self.ws.admit(try_into_v4(addr).ip()) else {
                     return Ok(());
                 };
                 Some(permit)
             } else {
-                None
+                permit
             };
+            let pending = Pending::new(self.tcp_punch.clone(), addr);
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink::Ws(a));
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
+                    let msg = RendezvousMessage::parse_from_bytes(&bytes)?;
                     if self.ws.enabled && sink.is_some() {
-                        match RendezvousMessage::parse_from_bytes(&bytes)?.union {
+                        match msg.union {
                             Some(rendezvous_message::Union::RegisterPeer(_)) => {
                                 let mut reply = RendezvousMessage::new();
                                 reply.set_register_peer_response(RegisterPeerResponse {
@@ -1432,7 +1478,7 @@ impl RendezvousServer {
                             _ => {}
                         }
                     }
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                    if !self.handle_tcp(msg, &pending, &mut sink, addr, key, ws).await {
                         break;
                     }
                 }
@@ -1441,18 +1487,13 @@ impl RendezvousServer {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
             let (a, mut b) = framed.split();
+            let pending = Pending::new(self.tcp_punch.clone(), addr);
             sink = Some(Sink::TcpStream(a));
             while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                let msg = RendezvousMessage::parse_from_bytes(&bytes)?;
+                if !self.handle_tcp(msg, &pending, &mut sink, addr, key, ws).await {
                     break;
                 }
-            }
-        }
-        if sink.is_none() {
-            let mut pending = self.tcp_punch.lock().await;
-            let addr = try_into_v4(addr);
-            if matches!(pending.get(&addr), Some((owner, _)) if Arc::ptr_eq(owner, &self.owner)) {
-                pending.remove(&addr);
             }
         }
         log::debug!("Tcp connection from {:?} closed", addr);
@@ -1506,9 +1547,7 @@ impl RendezvousServer {
             }
         }
 
-        if !key.is_empty() {
-            log::info!("Key: {}", key);
-        }
+        log::info!("Key authentication enabled: {}", !key.is_empty());
         Ok((key, out_sk))
     }
 
